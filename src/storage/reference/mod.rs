@@ -1,6 +1,8 @@
 //! This module deals with the storage and parsing of refs (`.git/refs`)
 
-use std::{io::prelude::Write, path::Path};
+use std::io::prelude::Write;
+#[cfg(feature = "native")]
+use std::path::Path;
 
 use winnow::{
     ModalResult, Parser,
@@ -15,6 +17,7 @@ use crate::{
     parsing::Stream,
 };
 
+#[cfg(feature = "native")]
 pub mod db;
 
 pub type RefName = String;
@@ -36,6 +39,7 @@ impl Ref {
     /// Opens a loose ref given its path, and given its name.
     ///
     /// No validation is done to ensure the name matches the path, so is trusted.
+    #[cfg(feature = "native")]
     pub fn open_loose(path: impl AsRef<Path>, name: &RefName) -> Result<Ref, TinygitError> {
         let pointer = RefPointer::decode_file(path)?;
 

@@ -3,27 +3,38 @@ name = "tinygit"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["native"]
+native = [
+    "dep:argh", "chrono/clock", "dep:crc32fast", "dep:indicatif",
+    "dep:itertools", "dep:memmap2", "dep:once_cell", "dep:owo-colors",
+    "dep:quick_cache", "flate2/zlib-rs",
+]
+
+[[bin]]
+name = "tinygit"
+required-features = ["native"]
+
 [dependencies]
-argh = "0.1.19"
+argh = { version = "0.1.19", optional = true }
 bitfield = "0.20.0"
 bstr = "1.13.1"
-chrono = "0.4.45"
-crc32fast = "1.5.3"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+crc32fast = { version = "1.5.3", optional = true }
 fallible-iterator = "0.3.0"
-flate2 = { version = "1.1.10", features = ["zlib-rs"] }
+flate2 = "1.1.10"
 hex = "0.4.3"
 humansize = "2.1.3"
-indicatif = "0.18.6"
-itertools = "0.15.0"
-memmap2 = "0.9.11"
+indicatif = { version = "0.18.6", optional = true }
+itertools = { version = "0.15.0", optional = true }
+memmap2 = { version = "0.9.11", optional = true }
 nutype = "0.7.0"
-once_cell = "1.21.3"
-owo-colors = { version = "4.4.0", features = ["supports-color", "supports-colors"] }
-quick_cache = "0.7.0"
+once_cell = { version = "1.21.3", optional = true }
+owo-colors = { version = "4.4.0", optional = true, features = ["supports-color", "supports-colors"] }
+quick_cache = { version = "0.7.0", optional = true }
 sha1 = "0.11.0"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.20"
-walkdir = "2.5.0"
 winnow = { version = "1.0.4", features = ["simd"] }
 
 [dev-dependencies]

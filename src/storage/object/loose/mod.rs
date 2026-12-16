@@ -1,8 +1,11 @@
 //! This module deals with loose objects, i.e. objects in `.git/objects/`.
 
+#[cfg(feature = "native")]
 pub mod bucket;
+#[cfg(feature = "native")]
 pub mod db;
 
+#[cfg(feature = "native")]
 pub use db::LooseDb;
 use nutype::nutype;
 use winnow::{

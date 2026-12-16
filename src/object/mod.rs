@@ -20,12 +20,14 @@ use winnow::{
     token::{literal, take},
 };
 
+#[cfg(feature = "native")]
+use crate::storage::object::LazyObject;
 use crate::{
     TinygitError,
     ende::{Decode, Encode},
     object::hash::ObjectHash,
     parsing::Stream,
-    storage::object::{LazyObject, RawObject},
+    storage::object::RawObject,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone, EnumDiscriminants, EnumIs, EnumTryAs)]
@@ -82,6 +84,7 @@ impl From<Tag> for Object {
     }
 }
 
+#[cfg(feature = "native")]
 impl TryFrom<LazyObject> for Object {
     type Error = TinygitError;
 
