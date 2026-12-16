@@ -35,8 +35,8 @@ await repo.commit("message", {
 });
 ```
 
-Browser writes support a SHA-1 repository and a v2 index without extensions or
-conflicts. The write lock coordinates callers of this module, not other Git clients.
+Browser writes support SHA-1 and index v2. They discard the `TREE` cache and reject
+other extensions or conflicts. The write lock only coordinates tinygit callers.
 
 For the browser test, install Playwright and Chromium, serve the repository root
 with `python3 -m http.server 9876`, then run `node wasm/test.mjs`.

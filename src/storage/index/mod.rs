@@ -59,7 +59,7 @@ impl Index {
             header: IndexHeader {
                 version: VERSION,
                 entries: 0,
-                has_extensions: false,
+                has_unsupported_extensions: false,
             },
             hash: ObjectHash::default(),
             entries: Vec::default(),
@@ -129,9 +129,9 @@ impl Index {
         self.entries.iter()
     }
 
-    /// Reports whether the input index had extensions that the encoder does not preserve.
-    pub fn has_extensions(&self) -> bool {
-        self.header.has_extensions
+    /// Reports whether the input index had extensions other than the disposable tree cache.
+    pub fn has_unsupported_extensions(&self) -> bool {
+        self.header.has_unsupported_extensions
     }
 
     /// Writes the index as a tree, with children written before their parents.
@@ -281,11 +281,9 @@ impl Decode for (IndexHeader, Vec<IndexEntry>, ObjectHash) {
 
         let entries = repeat(header.entries as usize, IndexEntry::parse).parse_next(input)?;
 
-        // TODO: support extensions
-        // read (and completel ignore) extensions
         while input.len() > 20 {
-            header.has_extensions = true;
-            take(4usize).parse_next(input)?;
+            let signature: &[u8] = take(4usize).parse_next(input)?;
+            header.has_unsupported_extensions |= signature != b"TREE";
 
             let size = be_u32.parse_next(input)?;
 
@@ -305,7 +303,7 @@ pub struct IndexHeader {
 
     /// Amount of entries found in the index
     entries: u32,
-    has_extensions: bool,
+    has_unsupported_extensions: bool,
 }
 
 impl Decode for IndexHeader {
@@ -317,7 +315,7 @@ impl Decode for IndexHeader {
         Ok(Self {
             entries,
             version,
-            has_extensions: false,
+            has_unsupported_extensions: false,
         })
     }
 }

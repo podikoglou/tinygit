@@ -281,7 +281,7 @@ fn read_index(bytes: Option<&[u8]>) -> Result<Index, JsError> {
         Some(bytes) => Index::from_bytes("index".into(), bytes).map_err(js_error)?,
         None => Index::new("index".into()),
     };
-    if index.has_extensions()
+    if index.has_unsupported_extensions()
         || index
             .entries()
             .any(|entry| entry.flags.stage() != 0 || entry.flags.extended())

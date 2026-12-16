@@ -157,6 +157,23 @@ try {
   assert.equal(committed.afterSecond, committed.second);
   assert.deepEqual(committed.parents, [committed.first]);
   assert.equal(committed.head, "ref: refs/heads/main\n");
+
+  const existing = await page.evaluate(async () => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const repo = await openOpfsRepository(await root.getDirectoryHandle("repo-5"));
+    const { hash } = await repo.head();
+    await repo.stageFile(new TextEncoder().encode("wasm.txt"), Uint8Array.of(0, 1, 255));
+    await repo.commit("OPFS", {
+      author: "Alex <alex@example.com> 1000000000 +0000",
+      expectedHead: hash,
+    });
+    const { commit } = await repo.head();
+    const tree = await repo.object(commit.tree);
+    return { parents: commit.parents, files: tree.entries.map(entry => new TextDecoder().decode(entry.name)) };
+  });
+  assert.deepEqual(existing.parents, ["424c4cc289103566a3286af3d01b30a755f1eeef"]);
+  assert.ok(existing.files.includes("wasm.txt"));
 } finally {
   await browser.close();
 }
