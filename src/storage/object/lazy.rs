@@ -1,15 +1,11 @@
-use std::{fs, io::Read, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use crate::{
     TinygitError,
     error::ParserContext,
-    object::{Object, hash::ObjectHash, parse_header},
-    parsing::{ParseNextExt, Stream},
+    object::{Object, hash::ObjectHash},
     storage::object::{RawObject, packed::Packfile},
 };
-
-use flate2::bufread::ZlibDecoder;
-use winnow::{Parser, token::take};
 
 /// An object which has not been loaded yet.
 ///
@@ -30,30 +26,7 @@ impl LazyObject {
     pub fn into_raw(&self) -> Result<RawObject, TinygitError> {
         match self {
             Self::Loose(path) => {
-                let contents = fs::read(path)?;
-
-                // decompress file contents
-                let mut decoder = ZlibDecoder::new(&contents[..]);
-
-                let mut decompressed = Vec::new();
-                decoder.read_to_end(&mut decompressed)?;
-
-                // parse just the header of the object
-                let mut stream = Stream::new(&decompressed);
-
-                let (r#type, size) = parse_header
-                    .parse_next(&mut stream)
-                    .context_err(ParserContext::File(path.clone()), &stream)?;
-
-                // take the object's payload verbatim
-                // NOTE: PERF: This creates a new Vec<u8>, so we have duplicate data in memory
-                // (`decompressed`, and `object_bytes`).
-                let object_bytes: Vec<u8> = take(size)
-                    .parse_next(&mut stream)
-                    .context_err(ParserContext::File(path.clone()), &stream)?
-                    .into();
-
-                Ok(RawObject::new(r#type, object_bytes))
+                RawObject::decode_compressed(&fs::read(path)?, ParserContext::File(path.clone()))
             }
             Self::Packed(packfile, offset) => {
                 let packed_obj = packfile.read_object_at_offset(*offset)?;

@@ -3,6 +3,7 @@
 use crate::{TinygitError, ende::Decode, ende::Encode, parsing::Stream};
 use bstr::BString;
 use nutype::nutype;
+#[cfg(feature = "native")]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 use winnow::{ModalResult, Parser, combinator::terminated, token::take_until};
 
@@ -38,6 +39,7 @@ impl Decode for FileName {
     }
 }
 
+#[cfg(feature = "native")]
 impl From<FileName> for PathBuf {
     fn from(val: FileName) -> Self {
         Self::from(OsString::from_vec(val.into_inner().into()))

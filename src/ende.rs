@@ -1,8 +1,6 @@
-use std::{
-    fs::{self},
-    io::Write,
-    path::Path,
-};
+use std::io::Write;
+#[cfg(feature = "native")]
+use std::{fs, path::Path};
 
 use winnow::{ModalResult, Parser as _};
 
@@ -50,6 +48,7 @@ pub trait Decode: Sized {
     }
 
     /// Parses from a [Path] with appropriate context.
+    #[cfg(feature = "native")]
     fn decode_file(path: impl AsRef<Path>) -> Result<Self, TinygitError> {
         let path = path.as_ref();
         let bytes = fs::read(path)?;

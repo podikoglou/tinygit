@@ -1,8 +1,11 @@
 //! This module deals with loose objects, i.e. objects in `.git/objects/`.
 
+#[cfg(feature = "native")]
 pub mod bucket;
+#[cfg(feature = "native")]
 pub mod db;
 
+#[cfg(feature = "native")]
 pub use db::LooseDb;
 use nutype::nutype;
 use winnow::{
@@ -68,7 +71,9 @@ impl Encode for CompressedLooseObject {
     fn encode<W: Write>(&self, writer: &mut W) -> Result<(), TinygitError> {
         let mut encoder = ZlibEncoder::new(writer, Compression::default());
 
-        self.as_ref().encode(&mut encoder)
+        self.as_ref().encode(&mut encoder)?;
+        encoder.finish()?;
+        Ok(())
     }
 }
 

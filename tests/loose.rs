@@ -1,11 +1,40 @@
-use std::path::Path;
+use std::{io::Write, path::Path};
 
+use flate2::{Compression, write::ZlibEncoder};
 use include_dir::{Dir, include_dir};
 use itertools::Itertools;
 use tinygit::{
+    ParserContext,
     ende::Decode,
-    storage::object::{LazyObject, loose::CompressedLooseObject},
+    storage::object::{LazyObject, RawObject, loose::CompressedLooseObject},
 };
+
+#[test]
+fn raw_loose_commit_keeps_its_original_bytes() {
+    let payload = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A  <a@b> 1000000000 +0000\ncommitter A <a@b> 1000000000 +0000\n\nhello\n";
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    write!(encoder, "commit {}\0", payload.len()).unwrap();
+    encoder.write_all(payload).unwrap();
+    let raw =
+        RawObject::decode_compressed(&encoder.finish().unwrap(), ParserContext::None).unwrap();
+
+    assert_eq!(raw.bytes, payload);
+    assert_eq!(
+        raw.hash().unwrap().to_string(),
+        "e42e0352d183a02a6b532a337e4141b59acf0e12"
+    );
+}
+
+#[test]
+fn raw_loose_object_requires_exact_payload_length() {
+    for bytes in [b"blob 2\0abc", b"blob 4\0abc"] {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(bytes).unwrap();
+        assert!(
+            RawObject::decode_compressed(&encoder.finish().unwrap(), ParserContext::None).is_err()
+        );
+    }
+}
 
 mod fixtures {
     use tinygit::{

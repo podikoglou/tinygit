@@ -1,2 +1,4 @@
 /target
+/wasm/target
+/wasm/pkg
 tests/__fuzz__/

@@ -6,32 +6,37 @@
 //!
 //! In particular, this deals with version 2 of the packfile format.
 
+#[cfg(feature = "native")]
 pub mod builder;
 pub mod delta;
+#[cfg(feature = "native")]
 pub mod idx;
+#[cfg(feature = "native")]
 pub mod idx_builder;
 mod object;
 pub mod stream;
 
 pub use object::*;
 
+#[cfg(feature = "native")]
 use std::{fs::File, path::PathBuf, sync::Arc};
 
+#[cfg(feature = "native")]
 use memmap2::Mmap;
-use winnow::{
-    ModalResult, Parser,
-    binary::be_u32,
-    combinator::seq,
-    error::StrContext,
-    token::{any, take},
-};
+#[cfg(feature = "native")]
+use winnow::token::take;
+use winnow::{ModalResult, Parser, binary::be_u32, combinator::seq, error::StrContext, token::any};
 
 use crate::{
     TinygitError,
     ende::{Decode, Encode},
+    parsing::Stream,
+};
+#[cfg(feature = "native")]
+use crate::{
     error::ParserContext,
     object::hash::ObjectHash,
-    parsing::{ParseNextExt, Stream},
+    parsing::ParseNextExt,
     storage::object::{
         LazyObject, ObjectDb, RawObject,
         packed::{idx::PackIndex, stream::PackStream},
@@ -42,6 +47,7 @@ use crate::{
 ///
 /// It should be noted that this does not support indexless packfiles. For operations where they are
 /// required (which are very rare), one should prefer to use the parser manually.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct Packfile {
     pub pack: (PathBuf, Mmap),
@@ -55,6 +61,7 @@ pub struct Packfile {
     pub name: String,
 }
 
+#[cfg(feature = "native")]
 impl Packfile {
     /// Creates an instance of [Packfile]. This memory maps the pack and (if present) index file,
     /// and parses their headers.
@@ -167,6 +174,7 @@ impl Packfile {
     }
 }
 
+#[cfg(feature = "native")]
 impl PartialEq for Packfile {
     fn eq(&self, other: &Self) -> bool {
         self.path() == other.path()
@@ -175,8 +183,10 @@ impl PartialEq for Packfile {
     }
 }
 
+#[cfg(feature = "native")]
 impl Eq for Packfile {}
 
+#[cfg(feature = "native")]
 impl ObjectDb for Packfile {
     fn raw_object(&self, hash: &ObjectHash) -> Result<RawObject, TinygitError> {
         self.raw_object(hash)

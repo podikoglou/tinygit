@@ -1,0 +1,21 @@
+# tinygit in the browser
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cargo build --locked --release --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/tinygit_wasm.wasm
+```
+
+Serve this directory over HTTPS or localhost. Pass the OPFS directory containing `.git`:
+
+```js
+import { openOpfsRepository } from "./opfs.js";
+
+const root = await navigator.storage.getDirectory();
+const repo = await openOpfsRepository(await root.getDirectoryHandle("repo"));
+const hash = await repo.writeBlob(new Uint8Array([0, 1, 255]));
+const { bytes } = await repo.rawObject(hash);
+```
+
+Writes use Web Locks to coordinate tinygit callers on the same origin.
