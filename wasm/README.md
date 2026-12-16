@@ -25,5 +25,8 @@ and commit messages are `Uint8Array`s.
 
 Reads cover loose objects and indexed packs up to 64 MiB. Reopen after a repack.
 
+`stageFile(pathBytes, bytes, mode)` stages one file without touching the working
+tree. Use mode `0o100644` or `0o100755`. Writes require OPFS file `move()` support.
+
 For the browser test, install Playwright and Chromium, serve the repository root
 with `python3 -m http.server 9876`, then run `node wasm/test.mjs`.

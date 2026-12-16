@@ -2,9 +2,10 @@ use serde::Serialize;
 use serde_bytes::ByteBuf;
 use tinygit::{
     ParserContext, TinygitError,
-    ende::Decode,
+    ende::{Decode, Encode},
     object::{Object, ObjectType, hash::ObjectHash},
     storage::{
+        index::{Flags, Index, IndexEntry, Mode, ObjectType as IndexObjectType},
         object::{
             RawObject,
             packed::{idx::PackIndex, raw_object_from_pack},
@@ -214,4 +215,66 @@ impl PackData {
     pub fn new(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
+}
+
+#[wasm_bindgen(js_name = stageFile)]
+pub fn stage_file(
+    index: Option<Vec<u8>>,
+    path: Vec<u8>,
+    hash: &str,
+    size: u32,
+    mode: u16,
+) -> Result<Vec<u8>, JsError> {
+    if path.split(|byte| *byte == b'/').any(|part| {
+        part.is_empty()
+            || part == b"."
+            || part == b".."
+            || part.eq_ignore_ascii_case(b".git")
+            || part.contains(&0)
+    }) {
+        return Err(JsError::new("invalid index path"));
+    }
+    let mut index = match index {
+        Some(bytes) => Index::from_bytes("index".into(), &bytes).map_err(js_error)?,
+        None => Index::new("index".into()),
+    };
+    if index.has_extensions()
+        || index
+            .entries()
+            .any(|entry| entry.flags.stage() != 0 || entry.flags.extended())
+    {
+        return Err(JsError::new(
+            "cannot rewrite an index with extensions or conflict entries",
+        ));
+    }
+    let mode = match mode {
+        0o100644 | 0o100755 => {
+            Mode::try_new(IndexObjectType::Regular, mode & 0o777).map_err(js_error)?
+        }
+        _ => return Err(JsError::new("expected a regular file mode")),
+    };
+
+    index.retain(|entry| {
+        let existing = entry.path_name.as_slice();
+        !(existing.starts_with(&path) && existing.get(path.len()) == Some(&b'/')
+            || path.starts_with(existing) && path.get(existing.len()) == Some(&b'/'))
+    });
+    index.add_entry(IndexEntry {
+        ctime_seconds: 0,
+        ctime_ns_fractions: 0,
+        mtime_seconds: 0,
+        mtime_ns_fractions: 0,
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        file_size: size,
+        hash: hash.parse().map_err(js_error)?,
+        flags: Flags::try_new(false, false, 0, path.len().min(0xfff) as u16).map_err(js_error)?,
+        path_name: path.into(),
+    });
+    let mut bytes = Vec::new();
+    index.encode(&mut bytes).map_err(js_error)?;
+    Ok(bytes)
 }

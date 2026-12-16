@@ -1,10 +1,12 @@
+#[cfg(feature = "native")]
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{ErrorKind, prelude::Write},
+    io::ErrorKind,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::Path,
 };
+use std::{io::Write, path::PathBuf};
 
 use bitfield::bitfield;
 use bstr::BString;
@@ -23,7 +25,7 @@ use winnow::{
 };
 
 use crate::{
-    TinygitError,
+    ParseError, ParserContext, TinygitError,
     ende::{Decode, Encode},
     object::hash::{ObjectHash, parse_object_hash},
     parsing::Stream,
@@ -48,12 +50,14 @@ impl Index {
             header: IndexHeader {
                 version: VERSION,
                 entries: 0,
+                has_extensions: false,
             },
             hash: ObjectHash::default(),
             entries: Vec::default(),
         }
     }
 
+    #[cfg(feature = "native")]
     pub fn open(path: PathBuf) -> Result<Self, TinygitError> {
         let (header, entries, hash) =
             <(IndexHeader, Vec<IndexEntry>, ObjectHash)>::decode_file(&path)?;
@@ -66,10 +70,32 @@ impl Index {
         })
     }
 
+    /// Reads and verifies an index from bytes.
+    pub fn from_bytes(path: PathBuf, input: &[u8]) -> Result<Self, TinygitError> {
+        let context = ParserContext::File(path.clone());
+        let (header, entries, hash) =
+            <(IndexHeader, Vec<IndexEntry>, ObjectHash)>::decode_bytes_with_context(
+                input,
+                context.clone(),
+            )?;
+        let actual = ObjectHash::from(Sha1::digest(&input[..input.len() - 20]));
+        if hash != actual {
+            return Err(ParseError::new(context, "index checksum mismatch").into());
+        }
+
+        Ok(Self {
+            path,
+            header,
+            hash,
+            entries,
+        })
+    }
+
     /// Tries to write to the index by acquiring the `index.lock`, fails if it's already being held.
+    #[cfg(feature = "native")]
     pub fn try_write(&self) -> Result<(), TinygitError> {
         // acquire the lock file
-        let lock_file = File::create_new(self.lock_path()).map_err(|err| {
+        let mut lock_file = File::create_new(self.lock_path()).map_err(|err| {
             if err.kind() == ErrorKind::AlreadyExists {
                 TinygitError::LockHeld
             } else {
@@ -77,17 +103,7 @@ impl Index {
             }
         })?;
 
-        let mut writer = HashingWriter::new(lock_file);
-
-        self.header.encode(&mut writer)?;
-
-        for entry in &self.entries {
-            entry.encode(&mut writer)?;
-        }
-
-        let (hash, mut writer) = writer.finalize();
-
-        writer.write_all(&hash)?;
+        self.encode(&mut lock_file)?;
 
         // written to the lock, we can now move that to the actual index file
         fs::rename(self.lock_path(), &self.path)?;
@@ -104,7 +120,13 @@ impl Index {
         self.entries.iter()
     }
 
+    /// Reports whether the input index had extensions that the encoder does not preserve.
+    pub fn has_extensions(&self) -> bool {
+        self.header.has_extensions
+    }
+
     /// Checks whether `path` is the path of an entry, or of a directory that contains one.
+    #[cfg(feature = "native")]
     pub fn is_tracked(&self, path: &Path, is_dir: bool) -> bool {
         self.entries.iter().any(|entry| {
             let entry_path = Path::new(OsStr::from_bytes(&entry.path_name));
@@ -153,15 +175,29 @@ impl Index {
     }
 }
 
+impl Encode for Index {
+    fn encode<W: Write>(&self, writer: &mut W) -> Result<(), TinygitError> {
+        let mut writer = HashingWriter::new(writer);
+        self.header.encode(&mut writer)?;
+        for entry in &self.entries {
+            entry.encode(&mut writer)?;
+        }
+        let (hash, writer) = writer.finalize();
+        writer.write_all(&hash)?;
+        Ok(())
+    }
+}
+
 impl Decode for (IndexHeader, Vec<IndexEntry>, ObjectHash) {
     fn parse(input: &mut Stream<'_>) -> ModalResult<Self> {
-        let header = IndexHeader::parse.parse_next(input)?;
+        let mut header = IndexHeader::parse.parse_next(input)?;
 
         let entries = repeat(header.entries as usize, IndexEntry::parse).parse_next(input)?;
 
         // TODO: support extensions
         // read (and completel ignore) extensions
         while input.len() > 20 {
+            header.has_extensions = true;
             take(4usize).parse_next(input)?;
 
             let size = be_u32.parse_next(input)?;
@@ -182,6 +218,7 @@ pub struct IndexHeader {
 
     /// Amount of entries found in the index
     entries: u32,
+    has_extensions: bool,
 }
 
 impl Decode for IndexHeader {
@@ -190,7 +227,11 @@ impl Decode for IndexHeader {
         let version = be_u32.verify(|x| *x == VERSION).parse_next(input)?;
         let entries = be_u32.parse_next(input)?;
 
-        Ok(Self { entries, version })
+        Ok(Self {
+            entries,
+            version,
+            has_extensions: false,
+        })
     }
 }
 

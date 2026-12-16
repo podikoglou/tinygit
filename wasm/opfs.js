@@ -1,4 +1,4 @@
-import init, { decodeLooseObject, decodeRef, IndexedPack, lookupPackedRef, PackData, prepareBlob } from "./pkg/tinygit_wasm.js";
+import init, { decodeLooseObject, decodeRef, IndexedPack, lookupPackedRef, PackData, prepareBlob, stageFile } from "./pkg/tinygit_wasm.js";
 
 const encoder = new TextEncoder();
 const packLimit = 64 * 1024 * 1024;
@@ -26,6 +26,25 @@ async function readFile(root, path) {
   const handle = await fileHandle(root, path);
   if (!handle) return null;
   return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+}
+
+async function writeFile(root, path, bytes) {
+  const parts = path.split("/");
+  const name = parts.pop();
+  for (const part of parts) root = await root.getDirectoryHandle(part, { create: true });
+  const temporary = `tinygit-${crypto.randomUUID()}.tmp`;
+  const file = await root.getFileHandle(temporary, { create: true });
+  let writer;
+  try {
+    writer = await file.createWritable();
+    await writer.write(bytes);
+    await writer.close();
+    await file.move(name);
+  } catch (error) {
+    await writer?.abort().catch(() => {});
+    await root.removeEntry(temporary).catch(() => {});
+    throw error;
+  }
 }
 
 function notFound(code, name) {
@@ -127,6 +146,15 @@ export async function openOpfsRepository(directory) {
     }
   }
 
+  async function storeObject(hash, compressed) {
+    const path = objectPath(hash);
+    if (await fileHandle(git, path)) {
+      (await loadLoose(hash)).free();
+      return;
+    }
+    await writeFile(git, path, compressed);
+  }
+
   return {
     object,
 
@@ -160,26 +188,31 @@ export async function openOpfsRepository(directory) {
       const blob = prepareBlob(typeof data === "string" ? encoder.encode(data) : data);
       try {
         const hash = blob.hash;
-        await navigator.locks.request("tinygit:opfs", async () => {
-          const path = objectPath(hash);
-          if (await fileHandle(git, path)) {
-            (await loadLoose(hash)).free();
-            return;
-          }
-          const file = await fileHandle(git, path, true);
-          const writer = await file.createWritable();
-          try {
-            await writer.write(blob.compressed);
-            await writer.close();
-          } catch (error) {
-            await writer.abort().catch(() => {});
-            throw error;
-          }
-        });
+        await navigator.locks.request("tinygit:opfs", () => storeObject(hash, blob.compressed));
         return hash;
       } finally {
         blob.free();
       }
+    },
+
+    async stageFile(path, data, mode = 0o100644) {
+      if (!(path instanceof Uint8Array) || !(data instanceof Uint8Array)) {
+        throw new TypeError("expected path and file bytes");
+      }
+      if (mode !== 0o100644 && mode !== 0o100755) throw new TypeError("invalid file mode");
+      return navigator.locks.request("tinygit:opfs", async () => {
+        const blob = prepareBlob(data);
+        try {
+          const index = await readFile(git, "index");
+          const hash = blob.hash;
+          const staged = stageFile(index ?? undefined, path, hash, data.length, mode);
+          await storeObject(hash, blob.compressed);
+          await writeFile(git, "index", staged);
+          return hash;
+        } finally {
+          blob.free();
+        }
+      });
     },
   };
 }

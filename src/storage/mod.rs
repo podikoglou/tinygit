@@ -1,4 +1,3 @@
-#[cfg(feature = "native")]
 pub mod index;
 pub mod object;
 pub mod reference;

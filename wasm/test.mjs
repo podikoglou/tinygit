@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
@@ -73,6 +76,35 @@ try {
     "blob",
     78000,
   ]);
+
+  const index = await page.evaluate(async () => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle("stage", { create: true });
+    const git = await dir.getDirectoryHandle(".git", { create: true });
+    await git.getDirectoryHandle("objects", { create: true });
+    const repo = await openOpfsRepository(dir);
+    await repo.stageFile(Uint8Array.of(100), Uint8Array.of(0));
+    await repo.stageFile(Uint8Array.of(100, 47, 255), Uint8Array.of(0, 1, 255), 0o100755);
+    const file = await (await git.getFileHandle("index")).getFile();
+    return [...new Uint8Array(await file.arrayBuffer())];
+  });
+  const temp = mkdtempSync(join(tmpdir(), "tinygit-stage-"));
+  const indexPath = join(temp, "index");
+  writeFileSync(indexPath, Buffer.from(index));
+  try {
+    const staged = execFileSync("git", ["ls-files", "--stage", "-z"], {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      env: { ...process.env, GIT_INDEX_FILE: indexPath },
+    });
+    assert.deepEqual(staged, Buffer.concat([
+      Buffer.from("100755 494b1410a95b9ef0a980c33411fbf7d564472741 0\td/"),
+      Buffer.of(255, 0),
+    ]));
+  } finally {
+    unlinkSync(indexPath);
+    rmdirSync(temp);
+  }
 } finally {
   await browser.close();
 }
