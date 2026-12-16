@@ -1,16 +1,25 @@
-use std::{fmt::Debug, io::Write};
+use std::{
+    fmt::Debug,
+    io::{Read, Write},
+};
 
+use flate2::bufread::ZlibDecoder;
 use humansize::{DECIMAL, format_size};
 use sha1::{Digest, Sha1};
 use strum::IntoDiscriminant;
-use winnow::Parser;
+use winnow::{
+    Parser,
+    combinator::{eof, terminated},
+    token::take,
+};
 
 use crate::{
     TinygitError,
     ende::{Decode, Encode},
     error::ParserContext,
     object::{
-        Object, ObjectType, blob::Blob, commit::Commit, hash::ObjectHash, tag::Tag, tree::Tree,
+        Object, ObjectType, blob::Blob, commit::Commit, hash::ObjectHash, parse_header, tag::Tag,
+        tree::Tree,
     },
     parsing::{ParseNextExt, Stream},
     storage::object::{
@@ -37,6 +46,22 @@ impl RawObject {
     /// Does **not** perform any validation.
     pub fn new(r#type: ObjectType, bytes: Vec<u8>) -> Self {
         Self { r#type, bytes }
+    }
+
+    /// Decodes a loose object without parsing or re-encoding its payload.
+    pub fn decode_compressed(input: &[u8], context: ParserContext) -> Result<Self, TinygitError> {
+        let mut decompressed = Vec::new();
+        ZlibDecoder::new(input).read_to_end(&mut decompressed)?;
+
+        let mut stream = Stream::new(&decompressed);
+        let (r#type, size) = parse_header
+            .parse_next(&mut stream)
+            .context_err(context.clone(), &stream)?;
+        let payload: &[u8] = terminated(take(size), eof)
+            .parse_next(&mut stream)
+            .context_err(context, &stream)?;
+
+        Ok(Self::new(r#type, payload.into()))
     }
 
     /// Parses the object bytes.

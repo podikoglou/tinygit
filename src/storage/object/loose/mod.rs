@@ -68,7 +68,9 @@ impl Encode for CompressedLooseObject {
     fn encode<W: Write>(&self, writer: &mut W) -> Result<(), TinygitError> {
         let mut encoder = ZlibEncoder::new(writer, Compression::default());
 
-        self.as_ref().encode(&mut encoder)
+        self.as_ref().encode(&mut encoder)?;
+        encoder.finish()?;
+        Ok(())
     }
 }
 
