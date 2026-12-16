@@ -1,13 +1,16 @@
+use std::collections::BTreeMap;
+#[cfg(feature = "native")]
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{ErrorKind, prelude::Write},
+    io::ErrorKind,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::Path,
 };
+use std::{io::Write, path::PathBuf};
 
 use bitfield::bitfield;
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 use sha1::{
     Digest, Sha1,
     digest::{array::Array, consts::U20},
@@ -23,10 +26,18 @@ use winnow::{
 };
 
 use crate::{
-    TinygitError,
+    ParseError, ParserContext, TinygitError,
     ende::{Decode, Encode},
-    object::hash::{ObjectHash, parse_object_hash},
+    fs::FileName,
+    identity::Identity,
+    object::{
+        Object,
+        commit::Commit,
+        hash::{ObjectHash, parse_object_hash},
+        tree::{Tree, TreeEntry, TreeKey},
+    },
     parsing::Stream,
+    time::Timestamp,
 };
 
 /// This is the version this parser/encoder is written for.
@@ -48,12 +59,14 @@ impl Index {
             header: IndexHeader {
                 version: VERSION,
                 entries: 0,
+                has_unsupported_extensions: false,
             },
             hash: ObjectHash::default(),
             entries: Vec::default(),
         }
     }
 
+    #[cfg(feature = "native")]
     pub fn open(path: PathBuf) -> Result<Self, TinygitError> {
         let (header, entries, hash) =
             <(IndexHeader, Vec<IndexEntry>, ObjectHash)>::decode_file(&path)?;
@@ -66,10 +79,32 @@ impl Index {
         })
     }
 
+    /// Reads and verifies an index from bytes.
+    pub fn from_bytes(path: PathBuf, input: &[u8]) -> Result<Self, TinygitError> {
+        let context = ParserContext::File(path.clone());
+        let (header, entries, hash) =
+            <(IndexHeader, Vec<IndexEntry>, ObjectHash)>::decode_bytes_with_context(
+                input,
+                context.clone(),
+            )?;
+        let actual = ObjectHash::from(Sha1::digest(&input[..input.len() - 20]));
+        if hash != actual {
+            return Err(ParseError::new(context, "index checksum mismatch").into());
+        }
+
+        Ok(Self {
+            path,
+            header,
+            hash,
+            entries,
+        })
+    }
+
     /// Tries to write to the index by acquiring the `index.lock`, fails if it's already being held.
+    #[cfg(feature = "native")]
     pub fn try_write(&self) -> Result<(), TinygitError> {
         // acquire the lock file
-        let lock_file = File::create_new(self.lock_path()).map_err(|err| {
+        let mut lock_file = File::create_new(self.lock_path()).map_err(|err| {
             if err.kind() == ErrorKind::AlreadyExists {
                 TinygitError::LockHeld
             } else {
@@ -77,17 +112,7 @@ impl Index {
             }
         })?;
 
-        let mut writer = HashingWriter::new(lock_file);
-
-        self.header.encode(&mut writer)?;
-
-        for entry in &self.entries {
-            entry.encode(&mut writer)?;
-        }
-
-        let (hash, mut writer) = writer.finalize();
-
-        writer.write_all(&hash)?;
+        self.encode(&mut lock_file)?;
 
         // written to the lock, we can now move that to the actual index file
         fs::rename(self.lock_path(), &self.path)?;
@@ -104,7 +129,91 @@ impl Index {
         self.entries.iter()
     }
 
+    /// Reports whether the input index had extensions other than the disposable tree cache.
+    pub fn has_unsupported_extensions(&self) -> bool {
+        self.header.has_unsupported_extensions
+    }
+
+    /// Writes the index as a tree, with children written before their parents.
+    pub fn write_tree(
+        &self,
+        mut write: impl FnMut(&Object) -> Result<ObjectHash, TinygitError>,
+    ) -> Result<ObjectHash, TinygitError> {
+        // directory -> entries of its tree. the root is the empty path
+        let mut trees: BTreeMap<BString, BTreeMap<TreeKey, TreeEntry>> = BTreeMap::new();
+
+        for entry in self.entries() {
+            let path = entry.path_name.as_bytes();
+            let (dir, name) = path.rsplit_once_str("/").unwrap_or((b"", path));
+            let key = TreeKey::new(FileName::try_new(name.into())?, entry.mode.raw() as u16);
+
+            trees
+                .entry(dir.into())
+                .or_default()
+                .insert(key, TreeEntry::new(entry.hash.clone()));
+        }
+
+        // a directory sorts before the ones inside of it
+        while let Some((dir, entries)) = trees.pop_last() {
+            let hash = write(&Object::Tree(Tree::new(entries)))?;
+
+            if dir.is_empty() {
+                return Ok(hash);
+            }
+
+            let (parent, name) = dir.rsplit_once_str("/").unwrap_or((b"", &dir));
+            let key = TreeKey::new(FileName::try_new(name.into())?, 0o40000);
+            trees
+                .entry(parent.into())
+                .or_default()
+                .insert(key, TreeEntry::new(hash));
+        }
+
+        write(&Object::Tree(Tree::new(BTreeMap::new())))
+    }
+
+    /// Writes the index's trees and a commit object without updating any refs.
+    pub fn write_commit(
+        &self,
+        message: impl Into<BString>,
+        author: (Identity, Timestamp),
+        committer: (Identity, Timestamp),
+        parent: Option<(Commit, ObjectHash)>,
+        mut write: impl FnMut(&Object) -> Result<ObjectHash, TinygitError>,
+    ) -> Result<ObjectHash, TinygitError> {
+        let is_empty = self.entries.is_empty();
+        if is_empty && parent.is_none() {
+            return Err(TinygitError::EmptyTree);
+        }
+
+        let tree = self.write_tree(&mut write)?;
+
+        if is_empty
+            && parent
+                .as_ref()
+                .is_some_and(|(commit, _)| commit.tree == tree)
+        {
+            return Err(TinygitError::EmptyTree);
+        }
+
+        // `git commit -m` stores the message followed by a newline
+        let mut description = message.into();
+        if !description.ends_with(b"\n") {
+            description.push(b'\n');
+        }
+
+        write(&Object::from(Commit {
+            tree,
+            parents: parent.into_iter().map(|(_, hash)| hash).collect(),
+            author,
+            committer,
+            extra: vec![],
+            description,
+        }))
+    }
+
     /// Checks whether `path` is the path of an entry, or of a directory that contains one.
+    #[cfg(feature = "native")]
     pub fn is_tracked(&self, path: &Path, is_dir: bool) -> bool {
         self.entries.iter().any(|entry| {
             let entry_path = Path::new(OsStr::from_bytes(&entry.path_name));
@@ -153,16 +262,28 @@ impl Index {
     }
 }
 
+impl Encode for Index {
+    fn encode<W: Write>(&self, writer: &mut W) -> Result<(), TinygitError> {
+        let mut writer = HashingWriter::new(writer);
+        self.header.encode(&mut writer)?;
+        for entry in &self.entries {
+            entry.encode(&mut writer)?;
+        }
+        let (hash, writer) = writer.finalize();
+        writer.write_all(&hash)?;
+        Ok(())
+    }
+}
+
 impl Decode for (IndexHeader, Vec<IndexEntry>, ObjectHash) {
     fn parse(input: &mut Stream<'_>) -> ModalResult<Self> {
-        let header = IndexHeader::parse.parse_next(input)?;
+        let mut header = IndexHeader::parse.parse_next(input)?;
 
         let entries = repeat(header.entries as usize, IndexEntry::parse).parse_next(input)?;
 
-        // TODO: support extensions
-        // read (and completel ignore) extensions
         while input.len() > 20 {
-            take(4usize).parse_next(input)?;
+            let signature: &[u8] = take(4usize).parse_next(input)?;
+            header.has_unsupported_extensions |= signature != b"TREE";
 
             let size = be_u32.parse_next(input)?;
 
@@ -182,6 +303,7 @@ pub struct IndexHeader {
 
     /// Amount of entries found in the index
     entries: u32,
+    has_unsupported_extensions: bool,
 }
 
 impl Decode for IndexHeader {
@@ -190,7 +312,11 @@ impl Decode for IndexHeader {
         let version = be_u32.verify(|x| *x == VERSION).parse_next(input)?;
         let entries = be_u32.parse_next(input)?;
 
-        Ok(Self { entries, version })
+        Ok(Self {
+            entries,
+            version,
+            has_unsupported_extensions: false,
+        })
     }
 }
 

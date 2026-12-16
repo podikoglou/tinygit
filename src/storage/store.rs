@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     path::PathBuf,
     sync::Arc,
@@ -7,19 +6,17 @@ use std::{
 
 use once_cell::sync::OnceCell;
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use crate::{
     TinygitError,
     ende::Encode,
     error::ParserContext,
-    fs::FileName,
     identity::Identity,
     object::{
         Object,
         commit::Commit,
         hash::{HashPrefix, ObjectHash},
-        tree::{Tree, TreeEntry, TreeKey},
     },
     storage::{
         index::Index,
@@ -210,40 +207,7 @@ impl Store {
     ///
     /// Equivalent to `git write-tree`.
     pub fn write_tree(&self) -> Result<ObjectHash, TinygitError> {
-        // directory -> entries of its tree. the root is the empty path
-        let mut trees: BTreeMap<BString, BTreeMap<TreeKey, TreeEntry>> = BTreeMap::new();
-
-        for entry in self.index()?.entries() {
-            let path = entry.path_name.as_bytes();
-            let (dir, name) = path.rsplit_once_str("/").unwrap_or((b"", path));
-
-            let key = TreeKey::new(FileName::try_new(name.into())?, entry.mode.raw() as u16);
-
-            trees
-                .entry(dir.into())
-                .or_default()
-                .insert(key, TreeEntry::new(entry.hash.clone()));
-        }
-
-        // a directory sorts before the ones inside of it, so a tree is written before its parent
-        while let Some((dir, entries)) = trees.pop_last() {
-            let hash = self.write_object(&Object::Tree(Tree::new(entries)))?;
-
-            if dir.is_empty() {
-                return Ok(hash);
-            }
-
-            let (parent, name) = dir.rsplit_once_str("/").unwrap_or((b"", &dir));
-            let key = TreeKey::new(FileName::try_new(name.into())?, 0o40000);
-
-            trees
-                .entry(parent.into())
-                .or_default()
-                .insert(key, TreeEntry::new(hash));
-        }
-
-        // an empty index is an empty tree
-        self.write_object(&Object::Tree(Tree::new(BTreeMap::new())))
+        self.index()?.write_tree(|object| self.write_object(object))
     }
 
     /// Commits the current index and moves `HEAD`.
@@ -253,41 +217,16 @@ impl Store {
         author: (Identity, Timestamp),
         committer: (Identity, Timestamp),
     ) -> Result<ObjectHash, TinygitError> {
-        let is_empty = self.index()?.entries().next().is_none();
-
-        let (parents, parent_tree) = match self.head() {
-            Ok((commit, hash)) => (vec![hash], Some(commit.tree)),
-            Err(TinygitError::RefNotFound) => (vec![], None),
+        let index = self.index()?;
+        let parent = match self.head() {
+            Ok(parent) => Some(parent),
+            Err(TinygitError::RefNotFound) => None,
             Err(err) => return Err(err),
         };
 
-        // an empty tree is only worth committing when it removes a parent's entries
-        if is_empty && parent_tree.is_none() {
-            return Err(TinygitError::EmptyTree);
-        }
-
-        let tree = self.write_tree()?;
-
-        if is_empty && parent_tree == Some(tree.clone()) {
-            return Err(TinygitError::EmptyTree);
-        }
-
-        // `git commit -m` stores the message followed by a newline
-        let mut description: BString = message.into();
-        if !description.ends_with(b"\n") {
-            description.push(b'\n');
-        }
-
-        let commit = Commit {
-            tree,
-            parents,
-            author,
-            committer,
-            extra: vec![],
-            description,
-        };
-
-        let hash = self.write_object(&Object::Commit(Box::new(commit)))?;
+        let hash = index.write_commit(message, author, committer, parent, |object| {
+            self.write_object(object)
+        })?;
 
         self.set_head(hash.clone())?;
 

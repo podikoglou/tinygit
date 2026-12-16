@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
@@ -73,6 +76,104 @@ try {
     "blob",
     78000,
   ]);
+
+  const index = await page.evaluate(async () => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle("stage", { create: true });
+    const git = await dir.getDirectoryHandle(".git", { create: true });
+    await git.getDirectoryHandle("objects", { create: true });
+    const repo = await openOpfsRepository(dir);
+    await repo.stageFile(Uint8Array.of(100), Uint8Array.of(0));
+    await repo.stageFile(Uint8Array.of(100, 47, 255), Uint8Array.of(0, 1, 255), 0o100755);
+    const file = await (await git.getFileHandle("index")).getFile();
+    return [...new Uint8Array(await file.arrayBuffer())];
+  });
+  const temp = mkdtempSync(join(tmpdir(), "tinygit-stage-"));
+  const indexPath = join(temp, "index");
+  writeFileSync(indexPath, Buffer.from(index));
+  try {
+    const staged = execFileSync("git", ["ls-files", "--stage", "-z"], {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      env: { ...process.env, GIT_INDEX_FILE: indexPath },
+    });
+    assert.deepEqual(staged, Buffer.concat([
+      Buffer.from("100755 494b1410a95b9ef0a980c33411fbf7d564472741 0\td/"),
+      Buffer.of(255, 0),
+    ]));
+  } finally {
+    unlinkSync(indexPath);
+    rmdirSync(temp);
+  }
+
+  const committed = await page.evaluate(async () => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle("stage");
+    const git = await dir.getDirectoryHandle(".git");
+    const head = await git.getFileHandle("HEAD", { create: true });
+    const writer = await head.createWritable();
+    await writer.write("ref: refs/heads/main\n");
+    await writer.close();
+    const repo = await openOpfsRepository(dir);
+
+    const author = "Alex <alex@example.com> 1000000000 +0000";
+    const first = await repo.commit("message", { author, expectedHead: null });
+    let stale;
+    try {
+      await repo.commit("stale", { author, expectedHead: null });
+    } catch (error) {
+      stale = error.message;
+    }
+
+    const prototype = FileSystemFileHandle.prototype;
+    const move = prototype.move;
+    let failed;
+    try {
+      prototype.move = function (name) {
+        if (name === "main") throw new Error("ref write failed");
+        return move.call(this, name);
+      };
+      await repo.commit("failed", { author, expectedHead: first });
+    } catch (error) {
+      failed = error.message;
+    } finally {
+      prototype.move = move;
+    }
+    const afterFailure = await repo.head();
+    const second = await repo.commit("second", { author, expectedHead: first });
+    const afterSecond = await repo.head();
+    return {
+      first, stale, failed, tree: afterFailure.commit.tree, afterFailure: afterFailure.hash,
+      second, afterSecond: afterSecond.hash, parents: afterSecond.commit.parents,
+      head: await (await head.getFile()).text(),
+    };
+  });
+  assert.equal(committed.first, "3ad1ae335f4d17140c95a419b3e2a3b1868a0d61");
+  assert.equal(committed.tree, "37fd555d7b33709f9ee553d25bd22403a183087e");
+  assert.equal(committed.stale, "HEAD changed");
+  assert.equal(committed.failed, "ref write failed");
+  assert.equal(committed.afterFailure, committed.first);
+  assert.equal(committed.afterSecond, committed.second);
+  assert.deepEqual(committed.parents, [committed.first]);
+  assert.equal(committed.head, "ref: refs/heads/main\n");
+
+  const existing = await page.evaluate(async () => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const repo = await openOpfsRepository(await root.getDirectoryHandle("repo-5"));
+    const { hash } = await repo.head();
+    await repo.stageFile(new TextEncoder().encode("wasm.txt"), Uint8Array.of(0, 1, 255));
+    await repo.commit("OPFS", {
+      author: "Alex <alex@example.com> 1000000000 +0000",
+      expectedHead: hash,
+    });
+    const { commit } = await repo.head();
+    const tree = await repo.object(commit.tree);
+    return { parents: commit.parents, files: tree.entries.map(entry => new TextDecoder().decode(entry.name)) };
+  });
+  assert.deepEqual(existing.parents, ["424c4cc289103566a3286af3d01b30a755f1eeef"]);
+  assert.ok(existing.files.includes("wasm.txt"));
 } finally {
   await browser.close();
 }
