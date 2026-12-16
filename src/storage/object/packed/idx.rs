@@ -1,7 +1,8 @@
 //! This module deals with the packfile index format.
 
+#[cfg(feature = "native")]
+use std::fs::{self, File};
 use std::{
-    fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -47,12 +48,17 @@ impl PartialEq for PackIndex {
 }
 
 impl PackIndex {
-    /// Creates an index of [PackIndex], memory mapping the file and reading its header.
+    /// Reads a pack index from disk.
+    #[cfg(feature = "native")]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TinygitError> {
-        let contents = fs::read(path.as_ref())?;
-        let mut stream = Stream::new(&contents[..]);
+        let path = path.as_ref();
+        Self::from_bytes(path.to_path_buf(), &fs::read(path)?)
+    }
 
-        let context = ParserContext::File(path.as_ref().to_path_buf());
+    /// Reads a pack index from bytes, using `path` to identify the source.
+    pub fn from_bytes(path: PathBuf, input: &[u8]) -> Result<Self, TinygitError> {
+        let mut stream = Stream::new(input);
+        let context = ParserContext::File(path.clone());
 
         // read idx header
         //
@@ -70,6 +76,10 @@ impl PackIndex {
             .last()
             .map(|x| Ok(*x as usize))
             .unwrap_or_else(|| Err(TinygitError::InvalidPackIndex))?;
+
+        if !fanout_table.is_sorted() || objects_count > stream.len().saturating_sub(40) / 28 {
+            return Err(TinygitError::InvalidPackIndex);
+        }
 
         let object_names = object_names(objects_count)
             .parse_next(&mut stream)
@@ -92,6 +102,15 @@ impl PackIndex {
             .parse_next(&mut stream)
             .context_err(context.clone(), &stream)?;
 
+        if offsets_1.iter().any(|offset| {
+            offset & 0x8000_0000 != 0 && (offset & 0x7fff_ffff) as usize >= offsets_2.len()
+        }) || offsets_2
+            .iter()
+            .any(|&offset| usize::try_from(offset).is_err())
+        {
+            return Err(TinygitError::InvalidPackIndex);
+        }
+
         let pack_checksum = checksum
             .parse_next(&mut stream)
             .context_err(context.clone(), &stream)?;
@@ -101,7 +120,7 @@ impl PackIndex {
             .context_err(context, &stream)?;
 
         Ok(Self {
-            path: path.as_ref().to_path_buf(),
+            path,
             objects_count,
             fanout_table,
             object_names,
@@ -125,6 +144,7 @@ impl PackIndex {
     }
 
     /// Writes the index to the filesystem, overwriting it if it already exists.
+    #[cfg(feature = "native")]
     pub fn write(&self) -> Result<(), TinygitError> {
         let mut file = File::create(&self.path)?;
 

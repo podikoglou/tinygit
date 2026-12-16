@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+
+async function addFixture(page, name) {
+  const tar = fileURLToPath(new URL(`../tests/fixtures/repos/${name}.tar`, import.meta.url));
+  const paths = execFileSync("tar", ["-tf", tar], { encoding: "utf8" }).trim().split("\n");
+  const files = paths.filter(path => path.startsWith("./.git/") && !path.endsWith("/"))
+    .map(path => [path.slice(2), [...execFileSync("tar", ["-xOf", tar, path])]]);
+
+  await page.evaluate(async ({ name, files }) => {
+    const root = await navigator.storage.getDirectory();
+    const repo = await root.getDirectoryHandle(name, { create: true });
+    for (const [path, data] of files) {
+      const parts = path.split("/");
+      const name = parts.pop();
+      let directory = repo;
+      for (const part of parts) directory = await directory.getDirectoryHandle(part, { create: true });
+      const file = await directory.getFileHandle(name, { create: true });
+      const writer = await file.createWritable();
+      await writer.write(Uint8Array.from(data));
+      await writer.close();
+    }
+  }, { name, files });
+}
+
+try {
+  const page = await browser.newPage();
+  await page.goto(process.env.TEST_URL ?? "http://127.0.0.1:9876/wasm/");
+  await addFixture(page, "repo-5");
+  await addFixture(page, "repo-7");
+
+  const result = await page.evaluate(async () => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const repo = await openOpfsRepository(await root.getDirectoryHandle("repo-5"));
+    const { hash, commit } = await repo.head();
+    const parent = await repo.object(commit.parents[0]);
+    const blob = await repo.writeBlob(Uint8Array.of(0, 1, 255));
+    return { hash, parents: commit.parents, parentType: parent.type, blob };
+  });
+  assert.equal(result.hash, "424c4cc289103566a3286af3d01b30a755f1eeef");
+  assert.deepEqual(result.parents, ["babbe85f1e25b2b7d2c4321bc9e278bae96b718b"]);
+  assert.equal(result.parentType, "commit");
+  assert.equal(result.blob, "494b1410a95b9ef0a980c33411fbf7d564472741");
+
+  await page.reload();
+  const persisted = await page.evaluate(async hash => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const repo = await openOpfsRepository(await root.getDirectoryHandle("repo-5"));
+    const raw = await repo.rawObject(hash);
+    return [raw.type, ...raw.bytes];
+  }, result.blob);
+  assert.deepEqual(persisted, ["blob", 0, 1, 255]);
+
+  const delta = await page.evaluate(async () => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const repo = await openOpfsRepository(await root.getDirectoryHandle("repo-7"));
+    const { commit, hash } = await repo.head();
+    const parent = await repo.object(commit.parents[0]);
+    const tree = await repo.object(parent.commit.tree);
+    const object = await repo.rawObject(tree.entries[0].hash);
+    return [hash, tree.entries[0].hash, object.type, object.bytes.length];
+  });
+  assert.deepEqual(delta, [
+    "13190c049f424b850ef398faa4048671c4bb464d",
+    "db8b4b08da60fba8e2b5edab88f9cbaa01972293",
+    "blob",
+    78000,
+  ]);
+} finally {
+  await browser.close();
+}
