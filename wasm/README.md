@@ -28,5 +28,15 @@ Reads cover loose objects and indexed packs up to 64 MiB. Reopen after a repack.
 `stageFile(pathBytes, bytes, mode)` stages one file without touching the working
 tree. Use mode `0o100644` or `0o100755`. Writes require OPFS file `move()` support.
 
+```js
+await repo.commit("message", {
+  author: "Alex <alex@example.com> 1000000000 +0000",
+  expectedHead: null, // or the current commit ID
+});
+```
+
+Browser writes support a SHA-1 repository and a v2 index without extensions or
+conflicts. The write lock coordinates callers of this module, not other Git clients.
+
 For the browser test, install Playwright and Chromium, serve the repository root
 with `python3 -m http.server 9876`, then run `node wasm/test.mjs`.

@@ -3,6 +3,7 @@ use serde_bytes::ByteBuf;
 use tinygit::{
     ParserContext, TinygitError,
     ende::{Decode, Encode},
+    identity::Identity,
     object::{Object, ObjectType, hash::ObjectHash},
     storage::{
         index::{Flags, Index, IndexEntry, Mode, ObjectType as IndexObjectType},
@@ -12,6 +13,7 @@ use tinygit::{
         },
         reference::{RefPointer, db},
     },
+    time::Timestamp,
 };
 use wasm_bindgen::prelude::*;
 
@@ -143,16 +145,27 @@ pub fn lookup_packed_ref(input: &[u8], name: &str) -> Result<Option<Reference>, 
 }
 
 #[wasm_bindgen]
-pub struct LooseBlob {
-    hash: String,
+pub struct LooseWrite {
+    hash: ObjectHash,
     compressed: Vec<u8>,
 }
 
+impl LooseWrite {
+    fn new(raw: RawObject) -> Result<Self, TinygitError> {
+        let mut compressed = Vec::new();
+        raw.encode_compressed(&mut compressed)?;
+        Ok(Self {
+            hash: raw.hash()?,
+            compressed,
+        })
+    }
+}
+
 #[wasm_bindgen]
-impl LooseBlob {
+impl LooseWrite {
     #[wasm_bindgen(getter)]
     pub fn hash(&self) -> String {
-        self.hash.clone()
+        self.hash.to_string()
     }
 
     #[wasm_bindgen(getter)]
@@ -162,12 +175,8 @@ impl LooseBlob {
 }
 
 #[wasm_bindgen(js_name = prepareBlob)]
-pub fn prepare_blob(bytes: Vec<u8>) -> Result<LooseBlob, JsError> {
-    let raw = RawObject::new(ObjectType::Blob, bytes);
-    let mut compressed = Vec::new();
-    raw.encode_compressed(&mut compressed).map_err(js_error)?;
-    let hash = raw.hash().map_err(js_error)?.to_string();
-    Ok(LooseBlob { hash, compressed })
+pub fn prepare_blob(bytes: Vec<u8>) -> Result<LooseWrite, JsError> {
+    LooseWrite::new(RawObject::new(ObjectType::Blob, bytes)).map_err(js_error)
 }
 
 #[wasm_bindgen(js_name = decodeLooseObject)]
@@ -234,19 +243,7 @@ pub fn stage_file(
     }) {
         return Err(JsError::new("invalid index path"));
     }
-    let mut index = match index {
-        Some(bytes) => Index::from_bytes("index".into(), &bytes).map_err(js_error)?,
-        None => Index::new("index".into()),
-    };
-    if index.has_extensions()
-        || index
-            .entries()
-            .any(|entry| entry.flags.stage() != 0 || entry.flags.extended())
-    {
-        return Err(JsError::new(
-            "cannot rewrite an index with extensions or conflict entries",
-        ));
-    }
+    let mut index = read_index(index.as_deref())?;
     let mode = match mode {
         0o100644 | 0o100755 => {
             Mode::try_new(IndexObjectType::Regular, mode & 0o777).map_err(js_error)?
@@ -277,4 +274,75 @@ pub fn stage_file(
     let mut bytes = Vec::new();
     index.encode(&mut bytes).map_err(js_error)?;
     Ok(bytes)
+}
+
+fn read_index(bytes: Option<&[u8]>) -> Result<Index, JsError> {
+    let index = match bytes {
+        Some(bytes) => Index::from_bytes("index".into(), bytes).map_err(js_error)?,
+        None => Index::new("index".into()),
+    };
+    if index.has_extensions()
+        || index
+            .entries()
+            .any(|entry| entry.flags.stage() != 0 || entry.flags.extended())
+    {
+        return Err(JsError::new(
+            "unsupported index extensions or conflict entries",
+        ));
+    }
+    Ok(index)
+}
+
+#[wasm_bindgen]
+pub struct CommitObjects {
+    hash: ObjectHash,
+    objects: std::vec::IntoIter<LooseWrite>,
+}
+
+#[wasm_bindgen]
+impl CommitObjects {
+    #[wasm_bindgen(getter)]
+    pub fn hash(&self) -> String {
+        self.hash.to_string()
+    }
+
+    pub fn next(&mut self) -> Option<LooseWrite> {
+        self.objects.next()
+    }
+}
+
+#[wasm_bindgen(js_name = prepareCommit)]
+pub fn prepare_commit(
+    index: Option<Vec<u8>>,
+    message: Vec<u8>,
+    author: &str,
+    committer: &str,
+    parent: Option<GitObject>,
+) -> Result<CommitObjects, JsError> {
+    let index = read_index(index.as_deref())?;
+    let author = <(Identity, Timestamp)>::decode_str(author).map_err(js_error)?;
+    let committer = <(Identity, Timestamp)>::decode_str(committer).map_err(js_error)?;
+    let parent = if let Some(GitObject(raw)) = parent {
+        let commit = raw
+            .into_object(ParserContext::None)
+            .map_err(js_error)?
+            .try_as_commit()
+            .ok_or_else(|| JsError::new("HEAD does not point to a commit"))?;
+        Some((*commit, raw.hash().map_err(js_error)?))
+    } else {
+        None
+    };
+    let mut objects = Vec::new();
+    let hash = index
+        .write_commit(message, author, committer, parent, |object| {
+            let write = LooseWrite::new(RawObject::try_from(object.clone())?)?;
+            let hash = write.hash.clone();
+            objects.push(write);
+            Ok(hash)
+        })
+        .map_err(js_error)?;
+    Ok(CommitObjects {
+        hash,
+        objects: objects.into_iter(),
+    })
 }

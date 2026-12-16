@@ -1,4 +1,6 @@
-import init, { decodeLooseObject, decodeRef, IndexedPack, lookupPackedRef, PackData, prepareBlob, stageFile } from "./pkg/tinygit_wasm.js";
+import init, {
+  decodeLooseObject, decodeRef, IndexedPack, lookupPackedRef, PackData, prepareBlob, prepareCommit, stageFile,
+} from "./pkg/tinygit_wasm.js";
 
 const encoder = new TextEncoder();
 const packLimit = 64 * 1024 * 1024;
@@ -211,6 +213,41 @@ export async function openOpfsRepository(directory) {
           return hash;
         } finally {
           blob.free();
+        }
+      });
+    },
+
+    async commit(message, { author, committer = author, expectedHead }) {
+      if (expectedHead !== null) objectPath(expectedHead);
+      if (typeof author !== "string" || typeof committer !== "string") {
+        throw new TypeError("expected Git author and committer lines");
+      }
+      const description = typeof message === "string" ? encoder.encode(message) : message;
+      if (!(description instanceof Uint8Array)) throw new TypeError("expected a commit message");
+      return navigator.locks.request("tinygit:opfs", async () => {
+        const { name, hash } = await resolveHead();
+        if (name === "HEAD" && !hash) throw notFound("RefNotFound", name);
+        if ((hash ?? null) !== expectedHead) throw new Error("HEAD changed");
+
+        const index = await readFile(git, "index");
+        const parent = hash ? await load(hash) : undefined;
+        const commit = prepareCommit(index ?? undefined, description, author, committer, parent);
+        try {
+          for (let object = commit.next(); object; object = commit.next()) {
+            try {
+              await storeObject(object.hash, object.compressed);
+            } finally {
+              object.free();
+            }
+          }
+
+          const current = await resolveHead();
+          if (current.name !== name || current.hash !== hash) throw new Error("HEAD changed");
+          const id = commit.hash;
+          await writeFile(git, name, encoder.encode(`${id}\n`));
+          return id;
+        } finally {
+          commit.free();
         }
       });
     },

@@ -105,6 +105,58 @@ try {
     unlinkSync(indexPath);
     rmdirSync(temp);
   }
+
+  const committed = await page.evaluate(async () => {
+    const { openOpfsRepository } = await import("./opfs.js");
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle("stage");
+    const git = await dir.getDirectoryHandle(".git");
+    const head = await git.getFileHandle("HEAD", { create: true });
+    const writer = await head.createWritable();
+    await writer.write("ref: refs/heads/main\n");
+    await writer.close();
+    const repo = await openOpfsRepository(dir);
+
+    const author = "Alex <alex@example.com> 1000000000 +0000";
+    const first = await repo.commit("message", { author, expectedHead: null });
+    let stale;
+    try {
+      await repo.commit("stale", { author, expectedHead: null });
+    } catch (error) {
+      stale = error.message;
+    }
+
+    const prototype = FileSystemFileHandle.prototype;
+    const move = prototype.move;
+    let failed;
+    try {
+      prototype.move = function (name) {
+        if (name === "main") throw new Error("ref write failed");
+        return move.call(this, name);
+      };
+      await repo.commit("failed", { author, expectedHead: first });
+    } catch (error) {
+      failed = error.message;
+    } finally {
+      prototype.move = move;
+    }
+    const afterFailure = await repo.head();
+    const second = await repo.commit("second", { author, expectedHead: first });
+    const afterSecond = await repo.head();
+    return {
+      first, stale, failed, tree: afterFailure.commit.tree, afterFailure: afterFailure.hash,
+      second, afterSecond: afterSecond.hash, parents: afterSecond.commit.parents,
+      head: await (await head.getFile()).text(),
+    };
+  });
+  assert.equal(committed.first, "3ad1ae335f4d17140c95a419b3e2a3b1868a0d61");
+  assert.equal(committed.tree, "37fd555d7b33709f9ee553d25bd22403a183087e");
+  assert.equal(committed.stale, "HEAD changed");
+  assert.equal(committed.failed, "ref write failed");
+  assert.equal(committed.afterFailure, committed.first);
+  assert.equal(committed.afterSecond, committed.second);
+  assert.deepEqual(committed.parents, [committed.first]);
+  assert.equal(committed.head, "ref: refs/heads/main\n");
 } finally {
   await browser.close();
 }
