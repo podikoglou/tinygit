@@ -9,7 +9,6 @@
 #[cfg(feature = "native")]
 pub mod builder;
 pub mod delta;
-#[cfg(feature = "native")]
 pub mod idx;
 #[cfg(feature = "native")]
 pub mod idx_builder;
@@ -18,28 +17,26 @@ pub mod stream;
 
 pub use object::*;
 
+use std::collections::HashSet;
 #[cfg(feature = "native")]
 use std::{fs::File, path::PathBuf, sync::Arc};
 
 #[cfg(feature = "native")]
 use memmap2::Mmap;
-#[cfg(feature = "native")]
 use winnow::token::take;
 use winnow::{ModalResult, Parser, binary::be_u32, combinator::seq, error::StrContext, token::any};
 
+#[cfg(feature = "native")]
+use crate::storage::object::{LazyObject, ObjectDb, packed::stream::PackStream};
 use crate::{
     TinygitError,
     ende::{Decode, Encode},
-    parsing::Stream,
-};
-#[cfg(feature = "native")]
-use crate::{
     error::ParserContext,
     object::hash::ObjectHash,
-    parsing::ParseNextExt,
+    parsing::{ParseNextExt, Stream},
     storage::object::{
-        LazyObject, ObjectDb, RawObject,
-        packed::{idx::PackIndex, stream::PackStream},
+        RawObject,
+        packed::{delta::Instruction, idx::PackIndex},
     },
 };
 
@@ -82,7 +79,7 @@ impl Packfile {
 
         // read packfile header
         let pack_header = PackfileHeader::decode_bytes_with_context(
-            &pack.1[..12],
+            pack.1.get(..12).ok_or(TinygitError::InvalidPackIndex)?,
             ParserContext::File(pack.0.to_owned()),
         )?;
 
@@ -123,14 +120,11 @@ impl Packfile {
     ///
     /// This does not resolve the deltas.
     pub fn read_object_at_offset(&self, offset: usize) -> Result<PackedObject, TinygitError> {
-        let mut stream = Stream::new(&self.pack.1[..]);
-        take(offset)
-            .parse_next(&mut stream)
-            .context_err(ParserContext::File(self.path().to_owned()), &stream)?;
-
-        PackedObject::parse
-            .parse_next(&mut stream)
-            .context_err(ParserContext::File(self.path().to_owned()), &stream)
+        read_object_at_offset(
+            &self.pack.1,
+            offset,
+            &ParserContext::File(self.path().to_owned()),
+        )
     }
 
     /// Reads an object by its ID ([ObjectHash]) from the packfile and returns it.
@@ -150,28 +144,111 @@ impl Packfile {
 
     /// Resolves a [PackedObject] into a [RawObject], resolving the deltas if it is deltified.
     pub fn resolve(&self, object: PackedObject) -> Result<RawObject, TinygitError> {
-        match object {
-            PackedObject::Deltified(_offset, object) => {
-                let (base, delta) = object.into_inner();
-
-                let base_packed = match base {
-                    BaseObject::Ref(id) => self.read_object_by_id(id),
-                    BaseObject::Ofs(offset) => self.read_object_at_offset(offset as usize),
-                }?;
-
-                let base_raw = self.resolve(base_packed)?;
-
-                Ok(base_raw.apply_delta(delta))
-            }
-
-            PackedObject::Undeltified(_, object) => Ok(object.into_inner()),
-        }
+        resolve(
+            &self.pack.1,
+            &self.idx,
+            object,
+            &ParserContext::File(self.path().to_owned()),
+        )
     }
 
     /// Returns the path of the packfile.
     pub fn path(&self) -> &PathBuf {
         &self.pack.0
     }
+}
+
+/// Reads and resolves an object from a pack and its index.
+pub fn raw_object_from_pack(
+    pack: &[u8],
+    index: &PackIndex,
+    hash: &ObjectHash,
+    context: ParserContext,
+) -> Result<RawObject, TinygitError> {
+    let header = pack.get(..12).ok_or(TinygitError::InvalidPackIndex)?;
+    let header = PackfileHeader::decode_bytes_with_context(header, context.clone())?;
+    let checksum: &[u8] = (&index.pack_checksum).into();
+    if header.objects as usize != index.len() || !pack.ends_with(checksum) {
+        return Err(TinygitError::InvalidPackIndex);
+    }
+
+    let offset = index
+        .lookup(hash.clone())
+        .ok_or(TinygitError::ObjectNotFound)?;
+    let object = read_object_at_offset(pack, offset, &context)?;
+    resolve(pack, index, object, &context)
+}
+
+fn read_object_at_offset(
+    pack: &[u8],
+    offset: usize,
+    context: &ParserContext,
+) -> Result<PackedObject, TinygitError> {
+    let end = pack.len().saturating_sub(20);
+    if !(12..end).contains(&offset) {
+        return Err(TinygitError::InvalidPackIndex);
+    }
+
+    let mut stream = Stream::new(&pack[..end]);
+    take(offset)
+        .parse_next(&mut stream)
+        .context_err(context.clone(), &stream)?;
+    PackedObject::parse
+        .parse_next(&mut stream)
+        .context_err(context.clone(), &stream)
+}
+
+fn resolve(
+    pack: &[u8],
+    index: &PackIndex,
+    mut object: PackedObject,
+    context: &ParserContext,
+) -> Result<RawObject, TinygitError> {
+    let mut seen = HashSet::new();
+    let mut deltas = Vec::new();
+    let mut raw = loop {
+        match object {
+            PackedObject::Undeltified(_, object) => break object.into_inner(),
+            PackedObject::Deltified(offset, deltified) => {
+                if !seen.insert(offset) {
+                    return Err(TinygitError::InvalidInstruction);
+                }
+                let (base, delta) = deltified.into_inner();
+                let offset = match base {
+                    BaseObject::Ref(id) => index.lookup(id).ok_or(TinygitError::ObjectNotFound)?,
+                    BaseObject::Ofs(offset) => usize::try_from(offset)?,
+                };
+                deltas.push(delta);
+                object = read_object_at_offset(pack, offset, context)?;
+            }
+        }
+    };
+
+    while let Some(delta) = deltas.pop() {
+        let len = raw.bytes.len() as u64;
+        if delta.base_object_size != len || delta.deltified_object_size > MAX_BUF_SIZE {
+            return Err(TinygitError::InvalidInstruction);
+        }
+        let mut size = 0;
+        for instruction in &delta.instructions {
+            size += match instruction {
+                Instruction::Insert(data) => data.0.len() as u64,
+                Instruction::Copy(copy) if copy.offset <= len && copy.size <= len - copy.offset => {
+                    copy.size
+                }
+                Instruction::Copy(_) => return Err(TinygitError::InvalidInstruction),
+            };
+            if size > delta.deltified_object_size {
+                return Err(TinygitError::InvalidInstruction);
+            }
+        }
+        if size != delta.deltified_object_size {
+            return Err(TinygitError::InvalidInstruction);
+        }
+        raw = raw.apply_delta(delta);
+    }
+
+    Ok(raw)
 }
 
 #[cfg(feature = "native")]

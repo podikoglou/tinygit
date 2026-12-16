@@ -5,7 +5,10 @@ use tinygit::{
     ende::Decode,
     object::{Object, ObjectType, hash::ObjectHash},
     storage::{
-        object::RawObject,
+        object::{
+            RawObject,
+            packed::{idx::PackIndex, raw_object_from_pack},
+        },
         reference::{RefPointer, db},
     },
 };
@@ -17,6 +20,15 @@ fn js_error(error: TinygitError) -> JsError {
 
 #[wasm_bindgen]
 pub struct GitObject(RawObject);
+
+impl GitObject {
+    fn checked(raw: RawObject, expected: ObjectHash) -> Result<Self, JsError> {
+        if raw.clone().hash().map_err(js_error)? != expected {
+            return Err(JsError::new("object does not match its ID"));
+        }
+        Ok(Self(raw))
+    }
+}
 
 #[wasm_bindgen]
 impl GitObject {
@@ -161,8 +173,45 @@ pub fn prepare_blob(bytes: Vec<u8>) -> Result<LooseBlob, JsError> {
 pub fn decode_loose_object(bytes: &[u8], id: &str) -> Result<GitObject, JsError> {
     let expected: ObjectHash = id.parse().map_err(js_error)?;
     let raw = RawObject::decode_compressed(bytes, ParserContext::None).map_err(js_error)?;
-    if raw.clone().hash().map_err(js_error)? != expected {
-        return Err(JsError::new("loose object does not match its ID"));
+    GitObject::checked(raw, expected)
+}
+
+#[wasm_bindgen]
+pub struct IndexedPack(PackIndex);
+
+#[wasm_bindgen]
+impl IndexedPack {
+    #[wasm_bindgen(constructor)]
+    pub fn new(path: String, bytes: &[u8]) -> Result<Self, JsError> {
+        PackIndex::from_bytes(path.into(), bytes)
+            .map(Self)
+            .map_err(js_error)
     }
-    Ok(GitObject(raw))
+
+    pub fn contains(&self, id: &str) -> Result<bool, JsError> {
+        Ok(self.0.lookup(id.parse().map_err(js_error)?).is_some())
+    }
+
+    pub fn read(&self, pack: &PackData, id: &str) -> Result<GitObject, JsError> {
+        let id = id.parse().map_err(js_error)?;
+        let raw = raw_object_from_pack(
+            &pack.0,
+            &self.0,
+            &id,
+            ParserContext::File(self.0.path.with_extension("pack")),
+        )
+        .map_err(js_error)?;
+        GitObject::checked(raw, id)
+    }
+}
+
+#[wasm_bindgen]
+pub struct PackData(Vec<u8>);
+
+#[wasm_bindgen]
+impl PackData {
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
 }

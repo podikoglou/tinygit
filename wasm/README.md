@@ -23,5 +23,7 @@ Writes use Web Locks to coordinate tinygit callers on the same origin.
 `head()` and `object(hash)` return parsed objects. Opaque fields such as tree names
 and commit messages are `Uint8Array`s.
 
+Reads cover loose objects and indexed packs up to 64 MiB. Reopen after a repack.
+
 For the browser test, install Playwright and Chromium, serve the repository root
 with `python3 -m http.server 9876`, then run `node wasm/test.mjs`.

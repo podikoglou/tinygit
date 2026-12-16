@@ -1,6 +1,7 @@
-import init, { decodeLooseObject, decodeRef, lookupPackedRef, prepareBlob } from "./pkg/tinygit_wasm.js";
+import init, { decodeLooseObject, decodeRef, IndexedPack, lookupPackedRef, PackData, prepareBlob } from "./pkg/tinygit_wasm.js";
 
 const encoder = new TextEncoder();
+const packLimit = 64 * 1024 * 1024;
 
 function objectPath(hash) {
   if (typeof hash !== "string" || !/^[0-9a-f]{40}$/.test(hash)) {
@@ -31,12 +32,36 @@ function notFound(code, name) {
   return Object.assign(new Error(`${code}: ${name}`), { code });
 }
 
+async function packIndexes(objects) {
+  let directory;
+  try {
+    directory = await objects.getDirectoryHandle("pack");
+  } catch (error) {
+    if (error.name === "NotFoundError") return [];
+    throw error;
+  }
+  const indexes = [];
+  for await (const [name, handle] of directory.entries()) {
+    if (handle.kind !== "file" || !/^pack-[0-9a-f]{40}\.idx$/.test(name)) continue;
+    const packName = `${name.slice(0, -4)}.pack`;
+    const pack = await fileHandle(directory, packName);
+    if (!pack) continue;
+    const file = await handle.getFile();
+    if (file.size > packLimit) throw new Error(`${name}: index exceeds ${packLimit} bytes`);
+    const index = new IndexedPack(name, new Uint8Array(await file.arrayBuffer()));
+    indexes.push({ pack, index });
+  }
+  return indexes;
+}
+
 export async function openOpfsRepository(directory) {
   await init();
   const git = await directory.getDirectoryHandle(".git");
-  await git.getDirectoryHandle("objects");
+  const objects = await git.getDirectoryHandle("objects");
+  let indexes;
+  let cachedPack;
 
-  async function load(hash) {
+  async function loadLoose(hash) {
     const path = objectPath(hash);
     const bytes = await readFile(git, path);
     if (!bytes) throw notFound("ObjectNotFound", hash);
@@ -45,6 +70,22 @@ export async function openOpfsRepository(directory) {
     } catch (cause) {
       throw new Error(`${path}: ${cause.message}`, { cause });
     }
+  }
+
+  async function load(hash) {
+    objectPath(hash);
+    for (const { pack, index } of await (indexes ??= packIndexes(objects))) {
+      if (!index.contains(hash)) continue;
+      if (cachedPack?.file !== pack) {
+        const file = await pack.getFile();
+        if (file.size > packLimit) throw new Error(`${file.name}: pack exceeds ${packLimit} bytes`);
+        const data = new PackData(new Uint8Array(await file.arrayBuffer()));
+        cachedPack?.data.free();
+        cachedPack = { file: pack, data };
+      }
+      return index.read(cachedPack.data, hash);
+    }
+    return loadLoose(hash);
   }
 
   async function reference(name) {
@@ -122,7 +163,7 @@ export async function openOpfsRepository(directory) {
         await navigator.locks.request("tinygit:opfs", async () => {
           const path = objectPath(hash);
           if (await fileHandle(git, path)) {
-            (await load(hash)).free();
+            (await loadLoose(hash)).free();
             return;
           }
           const file = await fileHandle(git, path, true);
