@@ -1,5 +1,7 @@
+#[cfg(feature = "native")]
 use std::{fs::File, path::PathBuf};
 
+#[cfg(feature = "native")]
 use memmap2::Mmap;
 use winnow::{
     ModalResult, Parser,
@@ -17,6 +19,7 @@ use crate::{
 };
 
 /// Provides a view over a `packed-refs` database file
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct RefsDb {
     pub path: PathBuf,
@@ -25,6 +28,7 @@ pub struct RefsDb {
     mmap: Mmap,
 }
 
+#[cfg(feature = "native")]
 impl RefsDb {
     /// Opens a `packed-refs` file
     pub fn open(path: PathBuf) -> Result<Self, TinygitError> {
@@ -46,29 +50,28 @@ impl RefsDb {
 
     /// Looks up a ref's unpeeled hash
     pub fn lookup(&self, name: &str) -> Result<Ref, TinygitError> {
-        // This is of couse an inefficient implementation. This does no binary search whatsoever,
-        // despite the file being sorted.
-        //
-        // TODO: implement this using binary search
-
-        let mut stream = Stream::new(&self.mmap);
-
-        terminated(parse_header, opt(newline))
-            .parse_next(&mut stream)
-            .context_err(ParserContext::File(self.path.clone()), &stream)?;
-
-        while !stream.is_empty() {
-            let entry = parse_entry
-                .parse_next(&mut stream)
-                .context_err(ParserContext::File(self.path.clone()), &stream)?;
-
-            if entry.name == name {
-                return Ok(entry);
-            }
-        }
-
-        Err(TinygitError::RefNotFound)
+        lookup_bytes(&self.mmap, name, ParserContext::File(self.path.clone()))
     }
+}
+
+/// Looks up a ref in the contents of a `packed-refs` file.
+pub fn lookup_bytes(input: &[u8], name: &str, context: ParserContext) -> Result<Ref, TinygitError> {
+    let mut stream = Stream::new(input);
+    terminated(parse_header, opt(newline))
+        .parse_next(&mut stream)
+        .context_err(context.clone(), &stream)?;
+
+    while !stream.is_empty() {
+        let entry = parse_entry
+            .parse_next(&mut stream)
+            .context_err(context.clone(), &stream)?;
+
+        if entry.name == name {
+            return Ok(entry);
+        }
+    }
+
+    Err(TinygitError::RefNotFound)
 }
 
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]

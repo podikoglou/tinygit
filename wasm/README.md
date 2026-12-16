@@ -19,3 +19,9 @@ const { bytes } = await repo.rawObject(hash);
 ```
 
 Writes use Web Locks to coordinate tinygit callers on the same origin.
+
+`head()` and `object(hash)` return parsed objects. Opaque fields such as tree names
+and commit messages are `Uint8Array`s.
+
+For the browser test, install Playwright and Chromium, serve the repository root
+with `python3 -m http.server 9876`, then run `node wasm/test.mjs`.

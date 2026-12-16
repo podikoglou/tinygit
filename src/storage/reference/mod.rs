@@ -17,7 +17,6 @@ use crate::{
     parsing::Stream,
 };
 
-#[cfg(feature = "native")]
 pub mod db;
 
 pub type RefName = String;

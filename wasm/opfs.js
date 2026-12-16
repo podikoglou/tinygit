@@ -1,4 +1,4 @@
-import init, { decodeLooseObject, prepareBlob } from "./pkg/tinygit_wasm.js";
+import init, { decodeLooseObject, decodeRef, lookupPackedRef, prepareBlob } from "./pkg/tinygit_wasm.js";
 
 const encoder = new TextEncoder();
 
@@ -47,7 +47,56 @@ export async function openOpfsRepository(directory) {
     }
   }
 
+  async function reference(name) {
+    if (name !== "HEAD" && (!name.startsWith("refs/") ||
+      name.split("/").some(part => !part || part.startsWith(".") || part.includes("\\") ||
+        part.includes("\0")))) {
+      throw new Error(`invalid reference: ${name}`);
+    }
+    const loose = await readFile(git, name);
+    if (loose) return decodeRef(loose);
+    const packed = await readFile(git, "packed-refs");
+    return packed ? lookupPackedRef(packed, name) : undefined;
+  }
+
+  async function resolveHead() {
+    const seen = new Set();
+    let name = "HEAD";
+    while (!seen.has(name)) {
+      seen.add(name);
+      const pointer = await reference(name);
+      if (!pointer) return { name };
+      try {
+        const hash = pointer.hash;
+        if (hash) return { name, hash };
+        name = pointer.target;
+      } finally {
+        pointer.free();
+      }
+    }
+    throw new Error(`symbolic reference cycle: ${name}`);
+  }
+
+  async function object(hash) {
+    const raw = await load(hash);
+    try {
+      return raw.parse();
+    } finally {
+      raw.free();
+    }
+  }
+
   return {
+    object,
+
+    async head() {
+      const { name, hash } = await resolveHead();
+      if (!hash) throw notFound("RefNotFound", name);
+      const parsed = await object(hash);
+      if (parsed.type !== "commit") throw new Error("HEAD does not point to a commit");
+      return { commit: parsed.commit, hash };
+    },
+
     async rawObject(hash) {
       const object = await load(hash);
       try {
